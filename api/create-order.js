@@ -1,5 +1,7 @@
 import Razorpay from "razorpay";
-import { createClient } from "@supabase/supabase-js";
+import { supabaseAdmin } from "./services/supabaseClient.js";
+import { sendSuccess, sendError } from "./utils/responseHandler.js";
+import { CreateOrderSchema } from "./utils/validators.js";
 
 const COURSE_PRICES = {
   "App Development with React Native": 19499,
@@ -10,33 +12,19 @@ const COURSE_PRICES = {
 };
 
 export default async function handler(req, res) {
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
-  }
+  if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   try {
-    const razorpay = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET,
-    });
-
-    const { amount, email, courseName, couponCode } = req.body;
+    const validatedData = CreateOrderSchema.parse(req.body);
+    const { amount, email, courseName, couponCode } = validatedData;
 
     const originalPrice = COURSE_PRICES[courseName];
-    if (!originalPrice) {
-      return res.status(400).json({ error: "Invalid course name." });
-    }
+    if (!originalPrice) return sendError(res, "Invalid course name.", 400);
 
     let finalAmount = originalPrice;
 
-    const supabase = createClient(
-      process.env.VITE_SUPABASE_URL,
-      process.env.SUPABASE_SERVICE_ROLE_KEY
-    );
-
-    // If coupon is provided, we MUST recalculate and validate securely
     if (couponCode) {
-      const { data: coupon, error: couponErr } = await supabase
+      const { data: coupon, error: couponErr } = await supabaseAdmin
         .from("coupons")
         .select("*")
         .eq("code", couponCode.toUpperCase())
@@ -44,7 +32,6 @@ export default async function handler(req, res) {
 
       if (coupon && !couponErr) {
         let isValid = true;
-        
         if (!coupon.is_active) isValid = false;
         if (coupon.expiry_date && new Date(coupon.expiry_date) < new Date()) isValid = false;
         if (coupon.usage_limit !== null && coupon.used_count >= coupon.usage_limit) isValid = false;
@@ -57,11 +44,15 @@ export default async function handler(req, res) {
           } else if (coupon.discount_type === "fixed") {
             discountAmount = coupon.discount_value;
           }
-          finalAmount = originalPrice - discountAmount;
-          if (finalAmount < 0) finalAmount = 0;
+          finalAmount = Math.max(0, originalPrice - discountAmount);
         }
       }
     }
+
+    const razorpay = new Razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: process.env.RAZORPAY_KEY_SECRET,
+    });
 
     const options = {
       amount: finalAmount * 100, // Convert to paise
@@ -71,7 +62,7 @@ export default async function handler(req, res) {
 
     const order = await razorpay.orders.create(options);
 
-    const { data: records, error: fetchErr } = await supabase
+    const { data: records, error: fetchErr } = await supabaseAdmin
       .from("student_registrations")
       .select("id")
       .eq("email", email)
@@ -81,29 +72,22 @@ export default async function handler(req, res) {
       .limit(1);
 
     if (fetchErr || !records || records.length === 0) {
-      console.error("Could not find pending registration:", fetchErr || "No records");
-      return res.status(400).json({ error: "No pending registration found" });
+      return sendError(res, "No pending registration found", 400);
     }
 
-    // Save the applied coupon code to the registration for incrementing later
     const updateData = { order_id: order.id };
-    if (couponCode) {
-      updateData.applied_coupon = couponCode.toUpperCase();
-    }
+    if (couponCode) updateData.applied_coupon = couponCode.toUpperCase();
 
-    const { error: updateErr } = await supabase
+    const { error: updateErr } = await supabaseAdmin
       .from("student_registrations")
       .update(updateData)
       .eq("id", records[0].id);
 
-    if (updateErr) {
-      console.error("Failed to update order_id:", updateErr);
-      return res.status(500).json({ error: "Failed to bind order to registration" });
-    }
+    if (updateErr) return sendError(res, "Failed to bind order to registration", 500);
 
-    res.status(200).json(order);
+    return res.status(200).json(order); // Maintain backward compatibility with client expecting straight JSON for now
   } catch (error) {
-    console.error("Razorpay order creation failed:", error);
-    res.status(500).json({ error: "Failed to create order" });
+    if (error.name === 'ZodError') return sendError(res, error.errors, 400);
+    return sendError(res, "Failed to create order");
   }
 }
